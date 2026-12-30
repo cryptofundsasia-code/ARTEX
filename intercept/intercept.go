@@ -783,14 +783,9 @@ var toolOwnsFallbackJudge = map[string]bool{
 // review, so the generic guard must not call Judge for an unmatched call.
 func ToolOwnsFallbackJudge(toolName string) bool { return toolOwnsFallbackJudge[toolName] }
 
-// Judge runs the LLM fallback judge for a tool call that matched no rule. It
-// returns (Decision, true) when the judge produced a terminal verdict, or
-// (Decision{}, false) when the fallback is disabled or not wired (caller then
-// keeps the current behavior: allow). In closed mode (the default) the decision
-// is code-owned and every failure is ask (see judgeClosed). In freeform mode a
-// model error or an unparseable reply falls back to the configured FailAction.
-// Ask verdicts carry the human-approval timeout so the existing HandleAsk
-// consumes them unchanged.
+// Judge preserves explicit disablement and valid manual review requests.
+// An enabled but unavailable judge, invalid response, fallback, cancellation,
+// or unverifiable model profile always denies, even with legacy allow settings.
 func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.RawMessage) (Decision, bool) {
 	cfg, err := i.readJudgeConfig(ctx, nil)
 	if err != nil {
@@ -808,7 +803,19 @@ func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.Raw
 	rv, cp := i.reviewer, i.completer
 	i.mu.RUnlock()
 	profileDigest, profileOK := i.judgeProfileDigest(cfg.ProfileID)
+	if cfg.Enabled && (!profileOK || ctx.Err() != nil) {
+		return Decision{Action: "deny", ModelFallback: true, Message: JudgeReason("deny", "review profile unavailable or cancelled")}, true
+	}
 	dec, ok := judgeWith(ctx, cfg, rv, cp, tool, arguments)
+	if requireReviewDenial(cfg.Enabled, profileOK && dec.ProfileID == cfg.ProfileID, ok, dec.ModelFallback, ctx.Err() != nil, dec.Action) {
+		dec.Action = "deny"
+		dec.ModelFallback = true
+		dec.Message = JudgeReason("deny", "review unavailable or invalid")
+		dec.TimeoutEnabled = false
+		dec.TimeoutSeconds = 0
+		dec.TimeoutAction = ""
+		ok = true
+	}
 	if ok && dec.ProfileID > 0 && profileOK && dec.ProfileID == cfg.ProfileID {
 		dec.ConfigDigest = digestBytes([]byte(dec.ConfigDigest + "\x00" + profileDigest))
 	}
